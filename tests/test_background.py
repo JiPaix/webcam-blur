@@ -318,6 +318,19 @@ def video(tmp_path):
     return write_video(tmp_path / "bg.avi", [grey(level) for level in LEVELS], fps=10)
 
 
+@pytest.fixture
+def from_the_file(monkeypatch):
+    """No loop is short enough to be kept in memory: each turn is read from the file."""
+    from webcam_blur import background as module
+    monkeypatch.setattr(module, "KEPT_BYTES", 0)
+
+
+@pytest.fixture
+def long_video(tmp_path, from_the_file):
+    """More than fits in the pipe: its ffmpeg is there for as long as it plays."""
+    return write_video(tmp_path / "long.avi", [grey(level, 640, 360) for level in LEVELS] * 2, fps=10)
+
+
 def test_video_plays_in_order_and_loops(video):
     background = Background(video, 128, 72)
     try:
@@ -342,7 +355,7 @@ def test_video_plays_at_its_own_speed(video):
 
 
 def test_video_is_not_played_faster_than_the_camera(tmp_path):
-    path = write_video(tmp_path / "fast.avi", [grey(level) for level in LEVELS] * 5, fps=60)
+    path = write_video(tmp_path / "fast.avi", [grey(level) for level in LEVELS] * 5, fps=50)
     background = Background(path, 128, 72, fps=10)
     try:
         assert background.rate == 10
@@ -357,15 +370,139 @@ def test_video_is_not_played_faster_than_the_camera(tmp_path):
     assert 7 <= pictures <= 13, f"{pictures} pictures made in a second for a 10 fps camera"
 
 
-def test_video_goes_on_when_its_decoder_dies(video):
+def test_video_goes_on_when_its_decoder_dies(long_video):
     """A damaged file that crashes ffmpeg: its process is started again, the stream is not touched."""
-    background = Background(video, 128, 72)
+    background = Background(long_video, 640, 360)
     try:
         watch(background, 0.3)
-        os.kill(background.proc.pid, signal.SIGKILL)
+        died = background.proc
+        assert died.poll() is None
+        os.kill(died.pid, signal.SIGKILL)
         assert len(watch(background, 1.0)) > 4, "still playing"
+        assert background.proc is not died
     finally:
         background.close(2)
+
+
+@pytest.mark.skipif(not hasattr(cv2, "imwriteanimation"), reason="this OpenCV cannot write animations")
+def test_pictures_that_come_faster_later_are_all_shown(tmp_path, monkeypatch):
+    """How fast a file goes is only known from its first seconds: a slideshow that ends in an
+    animation shows all of it."""
+    from webcam_blur import background as module
+    probe = module.probe
+    # As ffprobe answers when the slow part lasts longer than what it looks at.
+    monkeypatch.setattr(module, "probe", lambda path: {**probe(path), "rate": 1.0})
+    animation = cv2.Animation()
+    animation.frames = [grey(level) for level in LEVELS]
+    animation.durations = [700, 700, 100, 100, 100, 100]  # ms
+    path = str(tmp_path / "slides.gif")
+    if not cv2.imwriteanimation(path, animation):
+        pytest.skip("this OpenCV cannot write GIF animations")
+    background = Background(path, 128, 72)
+    try:
+        seen = watch(background, 3.6)  # 1.8 s per loop
+    finally:
+        background.close()
+    assert seen[:len(LEVELS) + 1] == [0, 1, 2, 3, 4, 5, 0], seen
+
+
+def test_video_that_starts_after_its_sound_does_not_wait_for_it(tmp_path, from_the_file):
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("videos need the ffmpeg and ffprobe commands")
+    path = str(tmp_path / "late.mkv")
+    frames = [grey(level) for level in LEVELS]
+    made = subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
+                           "-itsoffset", "2", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "64x36", "-r", "10",
+                           "-i", "-", "-map", "0:a", "-map", "1:v", "-t", "2.6", "-c:v", "mjpeg", "-q:v", "2",
+                           "-c:a", "pcm_s16le", path], input=b"".join(frame.tobytes() for frame in frames))
+    if made.returncode:
+        pytest.skip("this ffmpeg cannot make the file")
+    background = Background(path, 128, 72)
+    longest, last, since = 0.0, None, time.monotonic()
+    try:
+        end = since + 2.0
+        while time.monotonic() < end:
+            index = level_of(background.frame())
+            now = time.monotonic()
+            if index != last:
+                last, since = index, now
+            longest = max(longest, now - since)
+            time.sleep(0.01)
+    finally:
+        background.close()
+    assert longest < 0.5, f"a picture stayed {longest:.1f} s"
+
+
+@pytest.mark.skipif(not hasattr(cv2, "imwriteanimation"), reason="this OpenCV cannot write animations")
+@pytest.mark.parametrize("each", [20, 200])  # ms per picture; 20: the whole loop is shorter than two of the camera's
+def test_short_loop_is_read_once(tmp_path, monkeypatch, each):
+    """Kept in memory: not one ffmpeg started per turn."""
+    from webcam_blur import background as module
+    animation = cv2.Animation()
+    animation.frames = [grey(LEVELS[0]), grey(LEVELS[3])]
+    animation.durations = [each, each]
+    path = str(tmp_path / "blink.gif")
+    if not cv2.imwriteanimation(path, animation):
+        pytest.skip("this OpenCV cannot write GIF animations")
+    started, start = [], module.start
+
+    def counted(command, **options):
+        started.append(os.path.basename(command[0]))
+        return start(command, **options)
+
+    monkeypatch.setattr(module, "start", counted)
+    background = Background(path, 128, 72)
+    try:
+        seen = watch(background, 1.5)
+        assert background.proc is None and started.count("ffmpeg") == 1, started
+        if each == 200:
+            assert len(seen) >= 6 and set(seen) == {0, 3}, f"both pictures, in turn: {seen}"
+    finally:
+        background.close(2)
+    assert not background.thread.is_alive()
+
+
+def test_video_of_an_extreme_shape(tmp_path):
+    """A strip: cropped to the camera's shape before it is scaled, not scaled to 180 000 pixels wide first."""
+    strip = np.full((16, 2000, 3), 128, np.uint8)
+    path = write_video(tmp_path / "strip.avi", [strip] * 4, fps=10)
+    background = Background(path, 1280, 720)
+    background.close(2)
+    assert background.video and close_to(background.frame(), 128, 20)
+
+
+def test_ffprobe_stuck_on_a_file_ends_with_the_stream(tmp_path, monkeypatch):
+    """A network folder that stopped answering: what waits for it is not left behind."""
+    import threading
+    from webcam_blur import background as module
+    fake = tmp_path / "ffprobe"
+    fake.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/pid\nexec sleep 30\n")
+    fake.chmod(0o755)
+    which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda command: str(fake) if command == "ffprobe" else which(command))
+    monkeypatch.setattr(module, "stopped", threading.Event())
+    picture = write_image(tmp_path / "bg.png", grey(100))
+    result = []
+
+    def read():
+        try:
+            result.append(Background(picture, 64, 36))
+        except BackgroundError:
+            result.append(None)
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    deadline = time.monotonic() + 5
+    while not (tmp_path / "pid").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    time.sleep(0.05)
+    pid = int((tmp_path / "pid").read_text())
+    module.stop_all()
+    reader.join(3)
+    assert not reader.is_alive(), "the read ends at once"
+    with pytest.raises(OSError):
+        os.kill(pid, 0)
+    assert not module.running
 
 
 def test_slow_video_keeps_its_pace(tmp_path):
@@ -448,7 +585,7 @@ def test_video_shorter_than_its_sound_loops_without_a_pause(tmp_path):
     assert longest < 0.5, f"a picture stayed {longest:.1f} s"
 
 
-def test_video_that_cannot_be_opened_for_a_moment_plays_again(tmp_path, monkeypatch):
+def test_video_that_cannot_be_opened_for_a_moment_plays_again(tmp_path, monkeypatch, from_the_file):
     """A network folder's hiccup when the video starts over: not the end of the video."""
     from webcam_blur import background as module
     path = write_video(tmp_path / "bg.avi", [grey(level) for level in LEVELS], fps=20)
@@ -468,7 +605,7 @@ def test_video_that_cannot_be_opened_for_a_moment_plays_again(tmp_path, monkeypa
 
 
 def test_video_blurred_on_request(tmp_path):
-    path = write_video(tmp_path / "bg.avi", [checkerboard(320, 180)] * 4, fps=20)
+    path = write_video(tmp_path / "bg.avi", [checkerboard(320, 180), checkerboard(320, 180, 16)] * 2, fps=20)
     background = Background(path, 320, 180)
     try:
         sharp = sharpness(background.frame())
@@ -535,8 +672,8 @@ def test_pictures_nobody_takes_are_not_made(video):
         background.close()
 
 
-def test_close_stops_the_player(video):
-    background = Background(video, 128, 72)
+def test_close_stops_the_player(long_video):
+    background = Background(long_video, 640, 360)
     player = background.proc
     assert player.poll() is None
     background.close(2)

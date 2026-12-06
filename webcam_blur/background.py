@@ -9,6 +9,9 @@ the ffmpeg command, in a process of its own:
   takes that process with it, not the camera's stream.
 What a file is comes from reading it, not from its name.
 
+A video's pictures come at the camera's frame rate, each one shown for as long as the file
+says. A loop short enough to be kept in memory (most GIFs) is read once.
+
 Needs OpenCV: stream subprocess only. The settings window runs this module as a throwaway
 process to check a chosen file and get its preview:
 
@@ -35,10 +38,12 @@ import numpy as np
 # FFmpeg starts one decoding thread per core by default: about 60 MB more on a 1080p video,
 # for a speed a background does not need.
 DECODER_THREADS = 2
-DEFAULT_FPS = 25.0  # for files that do not say theirs
-SLOWEST = 0.1       # pictures a second: a slideshow that changes every 10 s
 REOPEN_EVERY = 1.0  # seconds between two attempts to play again a video that cannot be read at its end
 FFMPEG_TIMEOUT = 30  # seconds ffprobe gets to tell what a file is, and ffmpeg to give a first picture
+# A loop whose different pictures fit in this many bytes (and it in this many seconds) is kept
+# in memory once played: ffmpeg is not started again for each turn of a short animation.
+KEPT_BYTES = 64 << 20
+KEPT_SECONDS = 60
 HEIF_BRANDS = {b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs", b"mif1", b"mif2", b"msf1",
                b"avif", b"avis"}
 # FFmpeg draws text files as on a terminal of old, a few characters more per picture: any
@@ -103,6 +108,58 @@ def puts_tiles_together(version):
     return number is None or int(number.group(1)) >= 7  # no number: built from the development branch
 
 
+running = set()  # the ffmpeg and ffprobe processes started here
+running_lock = threading.Lock()
+stopped = threading.Event()  # no more of them: the stream ends
+
+
+def start(command, **options):
+    """Start ffmpeg or ffprobe, known to stop_all(). OSError if it cannot be."""
+    with running_lock:
+        if stopped.is_set():
+            raise OSError("stopping")
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                **options)
+        running.add(proc)
+    return proc
+
+
+def forget(proc):
+    with running_lock:
+        running.discard(proc)
+
+
+def stop_all():
+    """Before the stream's process ends: no ffmpeg or ffprobe stuck on a file is left behind."""
+    with running_lock:
+        stopped.set()
+        procs = list(running)
+    for proc in procs:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def output_of(command):
+    """What the command writes, or None if it cannot run or takes more than FFMPEG_TIMEOUT."""
+    try:
+        proc = start(command)
+    except OSError:
+        return None
+    try:
+        return proc.communicate(timeout=FFMPEG_TIMEOUT)[0]
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.communicate()
+        forget(proc)
+
+
 def source(path):
     """The file, as ffmpeg and ffprobe are told: never taken for an option or an address."""
     return "file:" + os.path.abspath(path)
@@ -124,19 +181,17 @@ def probe(path):
     command = shutil.which("ffprobe")
     if command is None:
         return None
+    answer = output_of(
+        [command, "-v", "error", "-select_streams", "v:0", "-count_packets", "-read_intervals", "%+#2",
+         "-show_entries", "stream=codec_name,r_frame_rate,avg_frame_rate,nb_read_packets", "-of", "json",
+         source(path)])
     try:
-        answer = subprocess.run(
-            [command, "-v", "error", "-select_streams", "v:0", "-count_packets", "-read_intervals", "%+#2",
-             "-show_entries", "stream=codec_name,r_frame_rate,avg_frame_rate,nb_read_packets", "-of", "json",
-             source(path)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-            timeout=FFMPEG_TIMEOUT).stdout
         stream = json.loads(answer)["streams"][0]
-        # The smallest step between two pictures (animations hold some longer than others)
-        # rather than the average.
+        # The rate is a guess from the file's first seconds: used to save work (see
+        # play_command), never to decide which pictures are shown.
         return {"codec": str(stream.get("codec_name", "")), "pictures": int(stream.get("nb_read_packets", 0)),
                 "rate": max(rate_of(stream.get("r_frame_rate")), rate_of(stream.get("avg_frame_rate")))}
-    except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError, AttributeError):
+    except (ValueError, LookupError, TypeError, AttributeError):
         return None
 
 
@@ -147,36 +202,36 @@ def ffmpeg_still(path):
     command = shutil.which("ffmpeg")
     if command is None:
         return None
-    try:
-        if is_heif(path):
-            version = subprocess.run([command, "-version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, text=True, timeout=FFMPEG_TIMEOUT).stdout
-            if not puts_tiles_together(version):
-                return None  # rather than the first tile shown for the whole photo
-        picture = subprocess.run(
-            [command, "-v", "error", "-nostdin", "-i", source(path), "-frames:v", "1",
-             "-f", "image2pipe", "-c:v", "bmp", "-pix_fmt", "bgr24", "-"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=FFMPEG_TIMEOUT).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
+    if is_heif(path):
+        version = output_of([command, "-version"])
+        if version is None or not puts_tiles_together(version.decode(errors="replace")):
+            return None  # rather than the first tile shown for the whole photo
+    picture = output_of([command, "-v", "error", "-nostdin", "-i", source(path), "-frames:v", "1",
+                         "-f", "image2pipe", "-c:v", "bmp", "-pix_fmt", "bgr24", "-"])
     return cv2.imdecode(np.frombuffer(picture, np.uint8), cv2.IMREAD_COLOR) if picture else None
 
 
-def play_command(command, path, width, height, rate):
-    """ffmpeg writing the video's pictures one after the other, once through: ``rate`` a
-    second, upright, scaled to fill ``width``x``height`` (what sticks out is cropped, centred),
-    as raw BGR. ``dar`` is the shape the picture is shown in: camcorder and DVD videos have
-    pixels that are not square."""
-    fill = (f"fps={rate:.6g},scale=w='max({width},ceil({height}*dar))':h='max({height},ceil({width}/dar))',"
-            f"setsar=1,crop={width}:{height}")
+def play_command(command, path, width, height, rate, fast=False):
+    """ffmpeg writing the video once through, as raw BGR pictures: ``rate`` a second (each
+    of the file's pictures repeated for as long as it is shown, or skipped if the file goes
+    faster), upright, cropped to the shape of ``width``x``height`` (centred) then scaled to
+    it. ``sar`` is the shape of the file's pixels: camcorder and DVD videos have them not
+    square. ``fast``: the file has more pictures a second than ``rate``; those skipped are
+    then not scaled, as those repeated are not otherwise."""
+    shape = f"{width}/{height}"
+    fill = (f"crop=w='max(1,min(iw,ih*{shape}/sar))':h='max(1,min(ih,iw*sar/({shape})))':exact=1,"
+            f"scale={width}:{height}:flags=bilinear,setsar=1")
+    pace = f"fps={rate:.6g}:eof_action=pass"
+    # The video counted from its own first picture: one that starts after the sound would
+    # stay on that picture for as long.
+    chain = f"setpts=PTS-STARTPTS,{pace},{fill}" if fast else f"setpts=PTS-STARTPTS,{fill},{pace}"
     return [command, "-v", "error", "-nostdin", "-threads", str(DECODER_THREADS), "-i", source(path),
-            "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", fill, "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+            "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", chain, "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
 
 
 class Background:
     """An image or a video file, scaled to the camera's size. A video plays in its own
-    thread, at its own pace (at most ``fps`` pictures a second: the camera's), and starts
-    again at the end."""
+    thread, at the camera's ``fps``, and starts again at the end."""
 
     def __init__(self, path, width, height, fps=30.0):
         self.path, self.size = path, (width, height)
@@ -194,13 +249,14 @@ class Background:
             raise BackgroundError(path)
         self.video = seen is not None and seen["pictures"] >= 2
         if self.video:
-            self.rate = min(max(seen["rate"] or DEFAULT_FPS, SLOWEST), fps if fps > 0 else 30.0)
+            self.rate = fps if 0 < fps <= 240 else 30.0
+            self.fast = seen["rate"] > self.rate
             first = self._start() and self._read(time.monotonic() + FFMPEG_TIMEOUT)
             if first is None or first is False:
                 self._end()
                 raise BackgroundError(path)
-            self._show(first)
-            self.thread = threading.Thread(target=self._play, daemon=True, name="background")
+            self._show(self._picture(first))
+            self.thread = threading.Thread(target=self._play, args=(first,), daemon=True, name="background")
             self.thread.start()
         else:
             try:
@@ -238,8 +294,7 @@ class Background:
         if command is None:
             return False
         try:
-            proc = subprocess.Popen(play_command(command, self.path, *self.size, self.rate), bufsize=0,
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            proc = start(play_command(command, self.path, *self.size, self.rate, self.fast), bufsize=0)
         except OSError:
             return False
         try:  # a larger pipe: fewer round trips per picture
@@ -250,21 +305,32 @@ class Background:
             self.proc = proc
         return True
 
-    def _end(self):
-        """Stop ffmpeg, if it runs."""
+    def _end(self, finished=False):
+        """Stop ffmpeg, if it runs. ``finished``: it wrote all it had, and is given a moment to
+        say how that went. True if it read the video to its end."""
         with self.lock:
             proc, self.proc = self.proc, None
-        if proc is not None:
+        if proc is None:
+            return False
+        if finished:
+            try:
+                proc.wait(1)
+            except subprocess.TimeoutExpired:
+                pass
+        code = proc.poll()
+        if code is None:
             try:
                 proc.kill()
             except OSError:
                 pass
-            proc.stdout.close()
-            proc.wait()
+        proc.stdout.close()
+        proc.wait()
+        forget(proc)
+        return code == 0
 
     def _read(self, deadline=None):
-        """The next picture from ffmpeg; None at the end of the video, when asked to stop, or
-        past ``deadline``."""
+        """The next picture from ffmpeg, as bytes; None at the end of the video, when asked to
+        stop, or past ``deadline``."""
         with self.lock:
             proc = self.proc
         if proc is None:
@@ -284,47 +350,86 @@ class Background:
                 got += count
         except (OSError, ValueError):  # closed meanwhile
             return None
-        return np.frombuffer(picture, np.uint8).reshape(height, width, 3)
+        return picture
 
-    def _play(self):
-        """Show a picture every 1/rate second. ffmpeg decodes ahead by one: it waits for its
-        pictures to be taken."""
+    def _picture(self, read):
+        width, height = self.size
+        return np.frombuffer(read, np.uint8).reshape(height, width, 3)
+
+    def _wait(self, due):
+        """Until the next picture is due, 1/rate after the one that was due at ``due``. Returns
+        when it is due, or None if asked to stop meanwhile."""
         period = 1 / self.rate
+        due += period
+        now = time.monotonic()
+        if due < now - period:
+            due = now  # late (decoding slower than the video plays): it slows down, nothing piles up
+        return None if self.stop.wait(max(0.0, due - now)) else due
+
+    def _put(self, frame):
+        """On show, unless it is already or nobody took the last one (a stream slower than
+        the video: not worth blurring)."""
+        if frame is self.current[0] or not self.wanted.is_set():
+            return
+        self.wanted.clear()  # before making it: a request that comes meanwhile is for the next one
+        try:
+            self._show(frame)
+        except Exception as e:  # one picture that cannot be shown does not end the video
+            print(f"background {self.path}: {e!r}", file=sys.stderr, flush=True)
+
+    def _play(self, read):
+        """Show the picture ffmpeg has ready every 1/rate second: it decodes ahead by one, and
+        waits for it to be taken. ``read``: the first one, on show."""
         due = time.monotonic()  # when the picture on show was due
+        frame = self.current[0]
+        # This turn's pictures, while they fit in memory. A picture repeated (held longer
+        # than 1/rate) is there once.
+        kept, room = [frame], KEPT_BYTES - len(read)
         try:
             while True:
-                due += period
-                now = time.monotonic()
-                if due < now - period:
-                    due = now  # decoding slower than the video plays: it slows down, nothing piles up
-                if self.stop.wait(max(0.0, due - now)):
+                due = self._wait(due)
+                if due is None:
                     return
-                frame = self._read()
-                while frame is None:  # the end: play it again
-                    self._end()
+                again = self._read()
+                if again is None:  # the end
                     if self.stop.is_set():
                         return
-                    frame = self._start() and self._read(time.monotonic() + FFMPEG_TIMEOUT)
-                    if frame is None or frame is False:
-                        # The file cannot be read right now (a network folder's hiccup): the
-                        # last picture stays, until it can. If the file is gone for good, the
-                        # stream is told so and closes this.
-                        frame = None
-                        self._end()
-                        if self.stop.wait(REOPEN_EVERY):
-                            return
-                        due = time.monotonic()
-                # Nobody took the last picture (a video faster than the webcam): this one is
-                # not worth blurring.
-                if not self.wanted.is_set():
-                    continue
-                self.wanted.clear()  # before making it: a request that comes meanwhile is for the next one
-                try:
-                    self._show(frame)
-                except Exception as e:  # one picture that cannot be shown does not end the video
-                    print(f"background {self.path}: {e!r}", file=sys.stderr, flush=True)
+                    if self._end(finished=True) and kept:
+                        return self._turn(kept, due)
+                    kept = None  # too long to keep, or not read to its end: played again from the file
+                    while again is None:
+                        again = self._start() and self._read(time.monotonic() + FFMPEG_TIMEOUT)
+                        if again is None or again is False:
+                            # The file cannot be read right now (a network folder's hiccup): the
+                            # last picture stays, until it can. If the file is gone for good, the
+                            # stream is told so and closes this.
+                            again = None
+                            self._end()
+                            if self.stop.wait(REOPEN_EVERY):
+                                return
+                            due = time.monotonic()
+                if again != read:
+                    read, frame = again, self._picture(again)
+                    room -= len(read)
+                if kept is not None:
+                    if room < 0 or len(kept) >= self.rate * KEPT_SECONDS:
+                        kept = None
+                    else:
+                        kept.append(frame)
+                self._put(frame)
         finally:
             self._end()
+
+    def _turn(self, pictures, due):
+        """Play a loop kept in memory, round and round."""
+        if all(picture is pictures[0] for picture in pictures):
+            return  # a single picture, on show already
+        while True:
+            for frame in pictures:
+                due = self._wait(due)
+                if due is None:
+                    return
+                self._put(frame)
 
     def close(self, wait=0):
         """Stops the player. Without waiting for it, unless asked: the stream closes a
@@ -345,6 +450,12 @@ class Background:
 
 def main():
     path, width, height = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+    try:
+        # The settings window stops a check that takes too long: with the ffmpeg or ffprobe
+        # it waits for, which this makes one group of.
+        os.setpgid(0, 0)
+    except OSError:
+        pass
     try:
         background = Background(path, width, height)
     except BackgroundError:

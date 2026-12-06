@@ -257,9 +257,10 @@ cannot create virtual cameras at runtime: build a newer one from source there.
   videos and animations by the `ffmpeg` command (not every distribution builds OpenCV
   with FFmpeg). What a file is comes from reading it, not from its name. It is scaled
   to fill the camera's picture, and the person is laid over it with the same cut-out. A
-  video is decoded in a process of its own, at its own frame rate (never faster than the
-  camera's), and starts again at the end: a slow, heavy or damaged video never holds the
-  webcam's frames back. A file that can't be read is replaced by the blur.
+  video is decoded in a process of its own, its pictures timed as the file says, at most
+  as many a second as the camera gives, and starts again at the end: a slow, heavy or
+  damaged video never holds the webcam's frames back. A short loop (most GIFs) is read
+  once and kept in memory. A file that can't be read is replaced by the blur.
 - **Quality** sets the model and the size of the frame it sees. The cut-out is then
   scaled back to the webcam's resolution:
 

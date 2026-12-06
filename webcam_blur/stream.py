@@ -27,7 +27,7 @@ import cv2
 import numpy as np
 
 from . import matting, ncnn, v4l2
-from .background import Background, BackgroundError
+from .background import Background, BackgroundError, stop_all
 from .files import UNKNOWN
 from .models import QUALITY_MODELS
 
@@ -318,6 +318,7 @@ def run(camera, out, mode, settings, stop):
         cap.release()
         if gpu is not None:
             gpu.close()
+        stop_all()  # an ffmpeg stuck on a file would stay behind, and hold the thread that waits for it
         chosen.close(1)
 
 

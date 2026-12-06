@@ -298,6 +298,39 @@ def test_tab_deleted_during_a_check(cam, picture, monkeypatch, capfd):
     assert "Traceback" not in capfd.readouterr().err
 
 
+def test_stopping_a_check_stops_what_it_waits_for(cam, picture, tmp_path, monkeypatch):
+    """The ffprobe a check started, stuck on a network folder: not left behind, one more a minute."""
+    import shutil
+    if not shutil.which("ffprobe"):
+        pytest.skip("needs the ffprobe command")
+    tab = cam[0]
+    fakes = tmp_path / "bin"
+    fakes.mkdir()
+    (fakes / "ffprobe").write_text(f"#!/bin/sh\necho $$ > {tmp_path}/pid\nexec sleep 30\n")
+    (fakes / "ffprobe").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fakes}{os.pathsep}{os.environ['PATH']}")
+    tab.set_background(picture)
+    tab.refresh()
+    check = tab.check
+    assert check is not None
+    deadline = time.monotonic() + 20
+    while not (tmp_path / "pid").exists() and time.monotonic() < deadline:
+        check.waitForFinished(50)
+    time.sleep(0.1)
+    pid = int((tmp_path / "pid").read_text())
+    tab.stop_check()
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(pid, 9)
+        pytest.fail("the check's ffprobe outlived it")
+
+
 def test_tab_forgotten_during_a_check(cam, picture, monkeypatch, capfd):
     """A tab Python lets go of while its check runs: Qt ends the check, and tells the tab's slots
     so. Python before 3.13 ended the whole app there."""

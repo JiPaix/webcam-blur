@@ -11,6 +11,7 @@ import base64
 import html
 import json
 import os
+import signal
 import time
 import weakref
 
@@ -60,17 +61,29 @@ def hold(check):
     CHECKS.add(check)
 
 
+def kill(check):
+    """Stop a check, with the ffmpeg it may be waiting for: its process leads a group (see
+    background.py), once it got that far."""
+    pid = check.processId()
+    if pid:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:  # no such group yet: it has started nothing
+            pass
+    check.kill()
+
+
 def drop(check):
     """End a check nobody waits for any more, without a word to its slots."""
     CHECKS.discard(check)
     if sip.isdeleted(check):
         return
-    for signal in (check.finished, check.errorOccurred):
+    for told in (check.finished, check.errorOccurred):
         try:
-            signal.disconnect()
+            told.disconnect()
         except TypeError:  # nothing connected (any more)
             pass
-    check.kill()
+    kill(check)
     check.waitForFinished(1000)
     check.deleteLater()
 
@@ -396,7 +409,7 @@ class CameraTab(QWidget):
         self.background = UNCHECKED if asked == self.slow else None
         self.slow = None
         if self.check is not None:
-            self.check.kill()  # still reading the previous file; on_checked() disposes of it
+            kill(self.check)  # still reading the previous file; on_checked() disposes of it
             self.check = None
         self.preview.setFixedSize(*size)
         self.show_background()  # the name now, the preview when it is ready
@@ -416,7 +429,7 @@ class CameraTab(QWidget):
         check.setProcessChannelMode(QProcess.ProcessChannelMode.ForwardedErrorChannel)  # why it failed: in the log
         # The check knows its tab without keeping it: the tab may go first (see CHECKS), and
         # the check is then stopped.
-        tab = weakref.ref(self, lambda _: sip.isdeleted(check) or check.kill())
+        tab = weakref.ref(self, lambda _: sip.isdeleted(check) or kill(check))
 
         def alive():
             target = tab()
@@ -434,7 +447,7 @@ class CameraTab(QWidget):
             if target is not None:
                 target.stop_slow_check(check)
             else:
-                check.kill()
+                kill(check)
 
         check.finished.connect(ended)
         check.errorOccurred.connect(  # "finished" does not come for a process that could not start
@@ -445,7 +458,7 @@ class CameraTab(QWidget):
     def stop_slow_check(self, check):
         if check is self.check:
             self.slow, self.slow_since, self.checked = self.checked, time.monotonic(), None  # tried again later
-        check.kill()
+        kill(check)
 
     def stop_check(self):
         """Before the tab goes: a check still running would report to a tab that is no more."""
