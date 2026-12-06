@@ -21,6 +21,7 @@ prints {"ok": true, "video": bool, "preview": <PNG in base64>}, or {"ok": false}
 """
 
 import base64
+import ctypes
 import fcntl
 import json
 import os
@@ -29,6 +30,7 @@ import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -118,8 +120,8 @@ def start(command, **options):
     with running_lock:
         if stopped.is_set():
             raise OSError("stopping")
-        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                **options)
+        options.setdefault("stderr", subprocess.DEVNULL)
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **options)
         running.add(proc)
     return proc
 
@@ -139,6 +141,14 @@ def stop_all():
             proc.kill()
         except OSError:
             pass
+
+
+def release_memory():
+    """Give freed memory back to the system (glibc keeps it otherwise)."""
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass  # not glibc
 
 
 def output_of(command):
@@ -242,6 +252,7 @@ class Background:
         self.thread = None
         self.proc = None  # ffmpeg, playing the video
         self.lock = threading.Lock()  # for ``proc``
+        self.complaints = None  # what ffmpeg has to say of the video's first turn (a file)
         if not os.path.isfile(path):  # also keeps out what would never finish reading: pipes, devices
             raise BackgroundError(path)
         seen = None if is_photo(path) else probe(path)
@@ -251,7 +262,7 @@ class Background:
         if self.video:
             self.rate = fps if 0 < fps <= 240 else 30.0
             self.fast = seen["rate"] > self.rate
-            first = self._start() and self._read(time.monotonic() + FFMPEG_TIMEOUT)
+            first = self._start(listen=True) and self._read(time.monotonic() + FFMPEG_TIMEOUT)
             if first is None or first is False:
                 self._end()
                 raise BackgroundError(path)
@@ -288,13 +299,17 @@ class Background:
             shown = again[2]
         return shown
 
-    def _start(self):
-        """Start ffmpeg on the file, from its first picture. False if that cannot be."""
+    def _start(self, listen=False):
+        """Start ffmpeg on the file, from its first picture. False if that cannot be.
+        ``listen``: what it complains of is kept, for _end() to tell."""
         command = shutil.which("ffmpeg")
         if command is None:
             return False
         try:
-            proc = start(play_command(command, self.path, *self.size, self.rate, self.fast), bufsize=0)
+            if listen:
+                self.complaints = tempfile.TemporaryFile()
+            proc = start(play_command(command, self.path, *self.size, self.rate, self.fast), bufsize=0,
+                         stderr=self.complaints if listen else subprocess.DEVNULL)
         except OSError:
             return False
         try:  # a larger pipe: fewer round trips per picture
@@ -307,9 +322,20 @@ class Background:
 
     def _end(self, finished=False):
         """Stop ffmpeg, if it runs. ``finished``: it wrote all it had, and is given a moment to
-        say how that went. True if it read the video to its end."""
+        say how that went. True if it read the video to its end, with nothing to say: it ends
+        the same way, but for a word, on a file that stops being readable halfway (a network
+        folder's hiccup)."""
         with self.lock:
             proc, self.proc = self.proc, None
+        complaints, self.complaints = self.complaints, None
+        try:
+            return self._ended(proc, finished) and complaints is not None and not os.fstat(complaints.fileno()).st_size
+        finally:
+            if complaints is not None:
+                complaints.close()
+
+    @staticmethod
+    def _ended(proc, finished):
         if proc is None:
             return False
         if finished:
@@ -396,7 +422,9 @@ class Background:
                         return
                     if self._end(finished=True) and kept:
                         return self._turn(kept, due)
-                    kept = None  # too long to keep, or not read to its end: played again from the file
+                    if kept is not None:  # not read to its end: played again from the file
+                        kept = None
+                        release_memory()
                     while again is None:
                         again = self._start() and self._read(time.monotonic() + FFMPEG_TIMEOUT)
                         if again is None or again is False:
@@ -413,7 +441,8 @@ class Background:
                     room -= len(read)
                 if kept is not None:
                     if room < 0 or len(kept) >= self.rate * KEPT_SECONDS:
-                        kept = None
+                        kept = None  # too long to keep
+                        release_memory()
                     else:
                         kept.append(frame)
                 self._put(frame)

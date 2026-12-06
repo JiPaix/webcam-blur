@@ -319,14 +319,18 @@ def test_stopping_a_check_stops_what_it_waits_for(cam, picture, tmp_path, monkey
     time.sleep(0.1)
     pid = int((tmp_path / "pid").read_text())
     tab.stop_check()
-    deadline = time.monotonic() + 3
-    while time.monotonic() < deadline:
+    def running():
+        """Not ended: one that nobody waited for (in a container, with no init to do it) stays listed."""
         try:
-            os.kill(pid, 0)
+            with open(f"/proc/{pid}/stat") as stat:
+                return stat.read().rpartition(")")[2].split()[0] != "Z"
         except OSError:
-            break
+            return False
+
+    deadline = time.monotonic() + 3
+    while running() and time.monotonic() < deadline:
         time.sleep(0.05)
-    else:
+    if running():
         os.kill(pid, 9)
         pytest.fail("the check's ffprobe outlived it")
 
