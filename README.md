@@ -198,8 +198,8 @@ kernel), so install those too.
 
 Requirements: Python ≥ 3.11, PyQt6, OpenCV, NumPy, pyudev, onnxruntime, and the
 v4l2loopback module (≥ 0.13). For the GPU: the ncnn library (`libncnn.so.1`, built with
-Vulkan) and a Vulkan driver. For HEIC and AVIF photos as backgrounds: the `ffmpeg`
-command, 7.0 or newer. Ubuntu 24.04 only packages v4l2loopback 0.12, which
+Vulkan) and a Vulkan driver. For videos and animations as backgrounds: the `ffmpeg` and
+`ffprobe` commands (7.0 or newer for HEIC and AVIF photos too). Ubuntu 24.04 only packages v4l2loopback 0.12, which
 cannot create virtual cameras at runtime: build a newer one from source there.
 
 1. Install the system files (as root):
@@ -253,13 +253,13 @@ cannot create virtual cameras at runtime: build a newer one from source there.
   ONNX Runtime on the processor, [ncnn](https://github.com/Tencent/ncnn) with Vulkan on the
   graphics card. The background is blurred with a background-weighted Gaussian, so the
   person doesn't bleed into the blur.
-- **A background image or video** is read by OpenCV, with FFmpeg behind it, in the
-  stream process. What a file is comes from reading it, not from its name. It is scaled
+- **A background image or video** is read for the stream process: images by OpenCV,
+  videos and animations by the `ffmpeg` command (not every distribution builds OpenCV
+  with FFmpeg). What a file is comes from reading it, not from its name. It is scaled
   to fill the camera's picture, and the person is laid over it with the same cut-out. A
-  video is decoded in its own thread, at its own frame rate, and starts again at the
-  end: a slow or heavy video never holds the webcam's frames back. Only the pictures
-  the stream actually shows are converted and scaled. A file that can't be read is
-  replaced by the blur.
+  video is decoded in a process of its own, at its own frame rate (never faster than the
+  camera's), and starts again at the end: a slow, heavy or damaged video never holds the
+  webcam's frames back. A file that can't be read is replaced by the blur.
 - **Quality** sets the model and the size of the frame it sees. The cut-out is then
   scaled back to the webcam's resolution:
 

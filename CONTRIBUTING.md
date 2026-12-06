@@ -38,7 +38,7 @@ the suffix.
 - `webcam_blur/stream.py`: the stream process (capture → matting → blurred or replaced
   background → virtual camera).
 - `webcam_blur/background.py`: the image or video shown instead of the background (OpenCV
-  with FFmpeg), and the check of a chosen file that the settings window runs.
+  for images, the `ffmpeg` command for videos), and the check of a chosen file that the settings window runs.
 - `webcam_blur/files.py`: whether a chosen background file changed, asked in a thread so
   that a disk that stopped answering never blocks the tray.
 - `webcam_blur/matting.py`: RVM on the CPU (onnxruntime).

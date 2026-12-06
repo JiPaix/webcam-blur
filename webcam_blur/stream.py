@@ -58,20 +58,20 @@ class Reading:
     """A background file being read, in a thread: a file on a network folder that stopped
     answering, or on a disk that has to wake up, must not freeze the camera's picture."""
 
-    def __init__(self, asked, width, height):
+    def __init__(self, asked, width, height, fps=30.0):
         self.asked = asked  # [file, stamp]
         self.done = threading.Event()
         self.lock = threading.Lock()
         self.background = None  # once done; None if the file cannot be read
         self.dropped = False
-        self.thread = threading.Thread(target=self._read, args=(asked[0], width, height), daemon=True,
+        self.thread = threading.Thread(target=self._read, args=(asked[0], width, height, fps), daemon=True,
                                        name="background-read")
         self.thread.start()
 
-    def _read(self, path, width, height):
+    def _read(self, path, width, height, fps):
         background = None
         try:
-            background = Background(path, width, height)
+            background = Background(path, width, height, fps)
         except BackgroundError:
             pass
         except Exception as e:  # e.g. not enough memory for a huge picture
@@ -98,8 +98,8 @@ class Reading:
 class ChosenBackground:
     """The image or video the settings ask for, read when what they ask for changes."""
 
-    def __init__(self, width, height, stop=None):
-        self.size = (width, height)
+    def __init__(self, width, height, stop=None, fps=30.0):
+        self.size = (width, height, fps)  # the camera's: a video is not played faster
         self.stop = stop        # set when the stream has to end: nothing waits for a file past that
         self.asked = None       # [file, stamp], or None: no file to show
         self.reading = None     # the file asked for, while it is read
@@ -215,7 +215,7 @@ def run(camera, out, mode, settings, stop):
     w, h = mode.width, mode.height
     cap = cv2.VideoCapture(camera, cv2.CAP_V4L2)
     gpu = None
-    chosen = ChosenBackground(w, h, stop)
+    chosen = ChosenBackground(w, h, stop, mode.fps)
     written = False  # no picture sent yet
     try:
         if not cap.isOpened():

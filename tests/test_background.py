@@ -3,6 +3,8 @@
 import base64
 import json
 import os
+import shutil
+import signal
 import struct
 import subprocess
 import time
@@ -46,14 +48,15 @@ def write_image(path, image):
     return str(path)
 
 
-def write_video(path, frames, fps):
-    """Motion JPEG in AVI: every OpenCV build writes and reads it."""
+def write_video(path, frames, fps, *options):
+    """A video of these pictures, made by the ffmpeg command (which videos need anyway)."""
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("videos need the ffmpeg and ffprobe commands")
     h, w = frames[0].shape[:2]
-    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), fps, (w, h))
-    assert writer.isOpened()
-    for frame in frames:
-        writer.write(frame)
-    writer.release()
+    made = subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}",
+                           "-r", str(fps), "-i", "-", "-c:v", "mjpeg", "-q:v", "2", *options, str(path)],
+                          input=b"".join(frame.tobytes() for frame in frames))
+    assert made.returncode == 0
     return str(path)
 
 
@@ -87,17 +90,6 @@ def test_cover_of_a_thin_strip():
     strip = np.full((500, 1, 3), 128, np.uint8)  # a gradient one pixel wide, say
     assert (cover(strip, 2560, 1080) == 128).all()
     assert cover(strip.transpose(1, 0, 2), 128, 54).shape == (54, 128, 3)
-
-
-def test_cover_with_pixels_wider_than_high():
-    """A 720x576 video shown 16:9: all of it fits a 16:9 camera, nothing is cropped."""
-    image = np.full((576, 720, 3), 128, np.uint8)
-    image[:40] = RED
-    image[:, :40] = BLUE
-    wide = cover(image, 1024, 576, 1024 / 720)
-    assert close_to(wide[10:30, 200:800], RED) and close_to(wide[100:500, 10:50], BLUE), "the edges are still there"
-    square = cover(image, 1024, 576)
-    assert not close_to(square[10:30, 200:800], RED), "as square pixels, the top would be cropped"
 
 
 def test_blur_strengths_are_ordered():
@@ -157,21 +149,26 @@ def test_file_type_comes_from_its_content(tmp_path):
     assert not Background(str(renamed), 320, 180).video
 
 
-def test_only_ffmpeg_reads_videos(tmp_path, monkeypatch):
-    """OpenCV's other readers would play scan_0002, scan_0003… after a numbered photo, or
-    take a minute to refuse a subtitle file."""
+def test_videos_do_not_go_through_opencv(tmp_path, video, monkeypatch):
+    """Whether OpenCV reads videos depends on who built it (Arch's does not, through FFmpeg);
+    its other readers play scan_0002, scan_0003… after a numbered photo."""
+    def unused(*arguments):
+        raise AssertionError("OpenCV's video reader")
+
+    monkeypatch.setattr(cv2, "VideoCapture", unused)
     for number in (1, 2, 3):
         write_image(tmp_path / f"scan_000{number}.bmp", grey(60 * number))
-    capture, readers = cv2.VideoCapture, []
+    photo = Background(str(tmp_path / "scan_0001.bmp"), 64, 36)
+    assert not photo.video and close_to(photo.frame(), 60)
+    played = Background(video, 64, 36)
+    played.close(2)
+    assert played.video
 
-    def recorded(path, *arguments):
-        readers.append(arguments[0] if arguments else None)
-        return capture(path, *arguments)
 
-    monkeypatch.setattr(cv2, "VideoCapture", recorded)
-    background = Background(str(tmp_path / "scan_0001.bmp"), 64, 36)
-    assert not background.video and close_to(background.frame(), 60)
-    assert readers and set(readers) == {cv2.CAP_FFMPEG}
+def test_video_without_the_ffmpeg_commands_is_refused(video, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda command: None)
+    with pytest.raises(BackgroundError):
+        Background(video, 64, 36)
 
 
 def test_text_is_not_a_video(tmp_path):
@@ -258,31 +255,29 @@ def test_photo_with_a_second_picture_is_not_a_video(tmp_path):
 
 
 def test_video_with_pixels_wider_than_high(tmp_path):
-    import shutil
-    import subprocess
-    if not shutil.which("ffmpeg"):
-        pytest.skip("needs the ffmpeg command to make the file")
-    path = str(tmp_path / "dvd.mkv")
-    source = "testsrc=size=720x576:rate=10:duration=1"
-    made = subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", source,
-                           "-vf", "setsar=64/45", "-c:v", "mjpeg", path])
-    if made.returncode:
-        pytest.skip("this ffmpeg cannot make the file")
+    """A 720x576 video shown 16:9, as DVDs and camcorders make them: all of it fits a 16:9
+    camera. Taken for square pixels, its top and bottom would be cropped."""
+    picture = np.full((576, 720, 3), 128, np.uint8)
+    picture[:48] = RED
+    picture[:, :48] = BLUE
+    path = write_video(tmp_path / "dvd.mkv", [picture] * 4, 10, "-vf", "setsar=64/45")
     background = Background(path, 1024, 576)
     try:
-        assert background.video and abs(background.aspect - 64 / 45) < 0.01
+        shown = background.frame()
     finally:
         background.close(2)
+    assert background.video
+    assert close_to(shown[8:32, 200:800], RED, 40) and close_to(shown[100:500, 8:56], BLUE, 40), "the edges are there"
     sideways = str(tmp_path / "sideways.mp4")
     made = subprocess.run(["ffmpeg", "-v", "error", "-y", "-display_rotation", "90", "-i", path, "-c", "copy",
                            sideways])
-    if not made.returncode:  # filmed sideways: OpenCV turns the pictures, and their pixels with them
+    if not made.returncode:  # filmed sideways: shown upright, its pixels turned with it
         background = Background(sideways, 576, 1024)
+        shown = background.frame()
         background.close(2)
-        assert abs(background.aspect - 45 / 64) < 0.01
-    plain = Background(write_video(tmp_path / "plain.avi", [grey(level) for level in LEVELS], fps=10), 128, 72)
-    plain.close(2)
-    assert plain.aspect == 1.0
+        edges = [shown[8:32, 100:476], shown[-32:-8, 100:476], shown[200:800, 8:32], shown[200:800, -32:-8]]
+        assert sum(close_to(edge, RED, 40) for edge in edges) == 1, "the red edge is whole, along one side"
+        assert sum(close_to(edge, BLUE, 40) for edge in edges) == 1
 
 
 def test_unreadable_files(tmp_path):
@@ -344,6 +339,33 @@ def test_video_plays_at_its_own_speed(video):
     finally:
         background.close()
     assert 10 <= len(seen) <= 18, f"{len(seen)} pictures in 1.5 s of a 10 fps video"
+
+
+def test_video_is_not_played_faster_than_the_camera(tmp_path):
+    path = write_video(tmp_path / "fast.avi", [grey(level) for level in LEVELS] * 5, fps=60)
+    background = Background(path, 128, 72, fps=10)
+    try:
+        assert background.rate == 10
+        pictures, last, end = 0, None, time.monotonic() + 1.0
+        while time.monotonic() < end:
+            background.frame()
+            if background.current[0] is not last:
+                pictures, last = pictures + 1, background.current[0]
+            time.sleep(0.005)
+    finally:
+        background.close()
+    assert 7 <= pictures <= 13, f"{pictures} pictures made in a second for a 10 fps camera"
+
+
+def test_video_goes_on_when_its_decoder_dies(video):
+    """A damaged file that crashes ffmpeg: its process is started again, the stream is not touched."""
+    background = Background(video, 128, 72)
+    try:
+        watch(background, 0.3)
+        os.kill(background.proc.pid, signal.SIGKILL)
+        assert len(watch(background, 1.0)) > 4, "still playing"
+    finally:
+        background.close(2)
 
 
 def test_slow_video_keeps_its_pace(tmp_path):
@@ -515,8 +537,11 @@ def test_pictures_nobody_takes_are_not_made(video):
 
 def test_close_stops_the_player(video):
     background = Background(video, 128, 72)
+    player = background.proc
+    assert player.poll() is None
     background.close(2)
     assert not background.thread.is_alive()
+    assert background.proc is None and player.poll() is not None, "its ffmpeg process is gone too"
 
 
 def test_video_file_removed_while_playing(tmp_path, video):
@@ -601,7 +626,7 @@ def test_file_written_again_does_not_stall_the_picture(monkeypatch):
     release.set()
 
     class Slow:
-        def __init__(self, path, width, height):
+        def __init__(self, path, width, height, fps=30.0):
             self.path = path
             release.wait(10)
             if path.endswith(".part"):
@@ -638,7 +663,7 @@ def test_file_chosen_during_a_call_does_not_stall_the_picture(monkeypatch):
     release = threading.Event()
 
     class Slow:
-        def __init__(self, path, width, height):
+        def __init__(self, path, width, height, fps=30.0):
             release.wait(10)
 
         def close(self, wait=0):
@@ -662,7 +687,7 @@ def test_file_chosen_during_a_call_does_not_stall_the_picture(monkeypatch):
 def test_file_that_changes_faster_than_it_is_read_is_still_shown(monkeypatch):
     """A big file still being copied: starting over at every change would never finish."""
     class Slow:
-        def __init__(self, path, width, height):
+        def __init__(self, path, width, height, fps=30.0):
             time.sleep(0.15)
 
         def close(self, wait=0):
@@ -684,7 +709,7 @@ def test_other_file_that_is_never_read_does_not_leave_the_one_before_on_show(mon
     release, closed = threading.Event(), []
 
     class Stuck:
-        def __init__(self, path, width, height):
+        def __init__(self, path, width, height, fps=30.0):
             self.path = path
             if "network" in path:
                 release.wait(10)
@@ -735,7 +760,7 @@ def test_end_of_the_stream_waits_for_a_file_being_read(monkeypatch):
     import threading
 
     class Slow:
-        def __init__(self, path, width, height):
+        def __init__(self, path, width, height, fps=30.0):
             time.sleep(0.3)
 
         def close(self, wait=0):
@@ -753,7 +778,7 @@ def test_waiting_for_a_file_ends_with_the_stream(monkeypatch):
     release, stop = threading.Event(), threading.Event()
 
     class Stuck:
-        def __init__(self, path, width, height):
+        def __init__(self, path, width, height, fps=30.0):
             release.wait(10)
 
         def close(self, wait=0):
@@ -770,7 +795,7 @@ def test_waiting_for_a_file_ends_with_the_stream(monkeypatch):
 
 
 def test_file_that_breaks_the_reader_counts_as_unreadable(monkeypatch):
-    def broken(path, width, height):
+    def broken(path, width, height, fps=30.0):
         raise MemoryError("a picture of a billion pixels")
 
     monkeypatch.setattr(stream, "Background", broken)
@@ -834,7 +859,7 @@ def test_file_that_takes_long_does_not_hold_the_picture(monkeypatch):
     release, closed = threading.Event(), []
 
     class Slow:
-        def __init__(self, path, width, height):
+        def __init__(self, path, width, height, fps=30.0):
             self.path = path
             release.wait(10)
 

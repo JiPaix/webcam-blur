@@ -12,9 +12,10 @@ import html
 import json
 import os
 import time
+import weakref
 
 from PyQt6 import sip
-from PyQt6.QtCore import QProcess, QProcessEnvironment, QStandardPaths, Qt, QTimer
+from PyQt6.QtCore import QCoreApplication, QProcess, QProcessEnvironment, QStandardPaths, Qt, QTimer
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
                              QPushButton, QScrollArea, QSizePolicy, QSlider, QTabWidget, QVBoxLayout, QWidget)
@@ -38,7 +39,7 @@ SECTIONS = {
 EXPOSURE = "exposure_time_absolute"  # in units of 100 µs
 
 EFFECTS = ("off", "blur", "file")  # the background choices, in display order
-# File types offered when choosing a background. Any other file OpenCV can read works too
+# File types offered when choosing a background. Any other file OpenCV or FFmpeg reads works too
 # ("All files"): what a file is comes from reading it (see background.py).
 MEDIA = ("jpg jpeg png webp avif heic heif jxl bmp tif tiff gif apng "
          "mp4 m4v mov mkv webm avi mpg mpeg ts wmv flv ogv 3gp").split()
@@ -46,6 +47,37 @@ PREVIEW_WIDTH = 128
 UNCHECKED = {"ok": False, "unchecked": True}  # the check gave no answer: nothing is known of the file
 CHECK_TIMEOUT = 20000  # ms: a check that takes longer (a stalled network folder) is stopped
 CHECK_AGAIN = 60       # s before a stopped check is tried again (the disk may have woken up)
+# The checks that run. Kept here, not by their tab: Qt ends a running process that is deleted
+# and tells its slots so, and a tab that Python's garbage collector deletes would take its
+# check along at a time when slots cannot run (Python 3.11 and 3.12 end the whole app there).
+CHECKS = set()
+
+
+def hold(check):
+    if not getattr(hold, "watched", False):
+        QCoreApplication.instance().aboutToQuit.connect(drop_all)  # none is left running when the app ends
+        hold.watched = True
+    CHECKS.add(check)
+
+
+def drop(check):
+    """End a check nobody waits for any more, without a word to its slots."""
+    CHECKS.discard(check)
+    if sip.isdeleted(check):
+        return
+    for signal in (check.finished, check.errorOccurred):
+        try:
+            signal.disconnect()
+        except TypeError:  # nothing connected (any more)
+            pass
+    check.kill()
+    check.waitForFinished(1000)
+    check.deleteLater()
+
+
+def drop_all():
+    for check in list(CHECKS):
+        drop(check)
 
 
 def mode_text(mode):
@@ -375,16 +407,39 @@ class CameraTab(QWidget):
         self.preview_scale = scale = self.devicePixelRatioF()
         self.checking = list(asked[:2])  # [file, stamp], as the worker names what cannot be read
         cmd, env = module_command("background")
-        self.check = check = QProcess(self)
+        self.check = check = QProcess()
+        hold(check)
         environment = QProcessEnvironment()
         for name, value in env.items():
             environment.insert(name, value)
         check.setProcessEnvironment(environment)
         check.setProcessChannelMode(QProcess.ProcessChannelMode.ForwardedErrorChannel)  # why it failed: in the log
-        check.finished.connect(lambda *_: self.on_checked(check))
+        # The check knows its tab without keeping it: the tab may go first (see CHECKS), and
+        # the check is then stopped.
+        tab = weakref.ref(self, lambda _: sip.isdeleted(check) or check.kill())
+
+        def alive():
+            target = tab()
+            return target if target is not None and not sip.isdeleted(target) else None
+
+        def ended(*_):
+            CHECKS.discard(check)
+            check.deleteLater()
+            target = alive()
+            if target is not None:
+                target.on_checked(check)
+
+        def too_long():
+            target = alive()
+            if target is not None:
+                target.stop_slow_check(check)
+            else:
+                check.kill()
+
+        check.finished.connect(ended)
         check.errorOccurred.connect(  # "finished" does not come for a process that could not start
-            lambda error: error == QProcess.ProcessError.FailedToStart and self.on_checked(check))
-        QTimer(check, singleShot=True, interval=CHECK_TIMEOUT, timeout=lambda: self.stop_slow_check(check)).start()
+            lambda error: error == QProcess.ProcessError.FailedToStart and ended())
+        QTimer(check, singleShot=True, interval=CHECK_TIMEOUT, timeout=too_long).start()
         check.start(cmd[0], [*cmd[1:], path, str(round(size[0] * scale)), str(round(size[1] * scale))])
 
     def stop_slow_check(self, check):
@@ -396,15 +451,11 @@ class CameraTab(QWidget):
         """Before the tab goes: a check still running would report to a tab that is no more."""
         if self.check is not None:
             check, self.check = self.check, None
-            check.finished.disconnect()
-            check.errorOccurred.disconnect()
-            check.kill()
-            check.waitForFinished(1000)
+            drop(check)
 
     def on_checked(self, check):
         if sip.isdeleted(self) or sip.isdeleted(self.status):
-            return  # the tab is being deleted (the app quits with the window open), its check with it
-        check.deleteLater()
+            return  # the tab is being deleted
         if check is not self.check:
             return  # another file was chosen meanwhile
         self.check = None

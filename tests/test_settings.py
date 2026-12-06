@@ -65,6 +65,12 @@ class FakeWorker:
         return v4l2.find_mode(self.modes, self.settings.get("mode")) or v4l2.auto_mode(self.modes)
 
 
+@pytest.fixture(autouse=True)
+def no_check_left_running():
+    yield
+    settings.drop_all()
+
+
 @pytest.fixture
 def cam(monkeypatch, tmp_path):
     fake = FakeWebcam()
@@ -281,9 +287,34 @@ def test_tab_deleted_during_a_check(cam, picture, monkeypatch, capfd):
     monkeypatch.setattr(settings, "module_command", lambda name: (["/bin/sh", "-c", "exec sleep 30"], {}))
     tab.set_background(picture)
     tab.refresh()
-    assert tab.check is not None and tab.check.waitForStarted(5000)
+    check = tab.check
+    assert check is not None and check.waitForStarted(5000)
     sip.delete(tab)
     QApplication.instance().processEvents()
+    assert check.state() == QProcess.ProcessState.Running, "not stopped at a time its slots cannot run"
+    settings.drop_all()  # as when the app quits
+    assert check.state() == QProcess.ProcessState.NotRunning and not settings.CHECKS
+    QApplication.instance().processEvents()
+    assert "Traceback" not in capfd.readouterr().err
+
+
+def test_tab_forgotten_during_a_check(cam, picture, monkeypatch, capfd):
+    """A tab Python lets go of while its check runs: Qt ends the check, and tells the tab's slots
+    so. Python before 3.13 ended the whole app there."""
+    import gc
+    _, _, config, _, worker = cam
+    monkeypatch.setattr(settings, "module_command", lambda name: (["/bin/sh", "-c", "exec sleep 30"], {}))
+    tab = settings.CameraTab(worker, config, lambda key, setting, value: config.camera(key).update({setting: value}),
+                             lambda w: "status")
+    tab.set_background(picture)
+    tab.refresh()
+    check = tab.check
+    assert check is not None and check.waitForStarted(5000)
+    del tab
+    gc.collect()
+    assert check.waitForFinished(5000), "its check is stopped"
+    QApplication.instance().processEvents()
+    assert check not in settings.CHECKS
     assert "Traceback" not in capfd.readouterr().err
 
 
@@ -316,7 +347,7 @@ def test_window_reads_each_file_once(monkeypatch, tmp_path, picture):
     window = settings.SettingsWindow(Manager(), config, lambda *a: None, lambda w: "status")
     window.open()
     tab = window.tabs.widget(0)
-    assert len(tab.findChildren(QProcess)) == 1, "opening the window must not start the check again"
+    assert len(settings.CHECKS) == 1, "opening the window must not start the check again"
     assert checked(tab)["ok"]
     window.close()
 

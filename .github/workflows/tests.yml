@@ -66,8 +66,12 @@ jobs:
       - name: Kernel headers and media modules
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential "linux-headers-$(uname -r)" "linux-modules-extra-$(uname -r)" \
-            libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+          sudo apt-get install -y build-essential "linux-headers-$(uname -r)" \
+            libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3 ffmpeg
+          # The media modules (videodev) come in linux-modules-extra where the kernel has
+          # that package, with the kernel itself elsewhere.
+          sudo apt-get install -y "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe videodev
       - name: Build and load v4l2loopback ${{ matrix.v4l2loopback }}
         run: |
           git clone --depth 1 --branch "${{ matrix.v4l2loopback }}" https://github.com/v4l2loopback/v4l2loopback.git /tmp/v4l2loopback
