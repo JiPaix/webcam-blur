@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from . import gpucheck, i18n, models
 from .config import QUALITIES, STRENGTHS, Config
+from .files import SHORT_PATIENCE, stamps
 from .i18n import number, tr
 from .manager import Manager
 from .resources import ResourceMeter
@@ -25,7 +26,7 @@ AUTOSTART = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "
 
 
 def webcam_icon(fg, blur_on, live):
-    """Drawn webcam: blue lens when blur is on, red dot while a camera is in use."""
+    """Drawn webcam: blue lens when the background effect is on, red dot while a camera is in use."""
     pm = QPixmap(64, 64)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
@@ -54,19 +55,27 @@ def engine_text(engine):
 
 
 def camera_state(worker):
-    """("blur on" / "blur off", "idle" / "in use, GPU" / error) of one webcam."""
+    """("blur on" / "blur off" / "custom background on"…, "idle" / "in use, GPU" / error) of one webcam."""
     if worker.error:
         status = tr("status.error", error=tr(worker.error))
     elif worker.in_use:
         status = tr("status.in_use", engine=engine_text(worker.engine))
     else:
         status = tr("status.idle")
-    return tr("tooltip.on" if worker.settings["blur"] else "tooltip.off"), status
+    settings = worker.settings
+    # A file that is gone, or that the stream cannot read, is replaced by the blur (see stream.py).
+    file = settings["background_file"] if settings["background"] == "file" else None
+    if file:
+        stamp = stamps.get(file, SHORT_PATIENCE)
+        if worker.background_error or stamp is None or worker.unreadable == [file, stamp]:
+            file = None
+    effect = "file" if file else "blur"
+    return tr(f"state.{effect}_{'on' if settings['blur'] else 'off'}"), status
 
 
 def camera_status(worker):
     state, status = camera_state(worker)
-    return tr("settings.status", state=state, status=status)
+    return tr("settings.status", state=state[:1].upper() + state[1:], status=status)
 
 
 class Tray:
@@ -150,7 +159,7 @@ class Tray:
         self.settings.open()
 
     def on_activated(self, reason):
-        # Left click: blur on/off for all cameras at once.
+        # Left click: background effect on/off for all cameras at once.
         workers = self.manager.workers
         if reason == QSystemTrayIcon.ActivationReason.Trigger and workers:
             any_on = any(w.settings["blur"] for w in workers.values())
@@ -166,8 +175,8 @@ class Tray:
             self.layout = layout
             self.build_menu()
         workers = sorted(self.manager.workers.values(), key=lambda w: w.camera.name)
-        lines = [tr("tooltip.camera", name=w.camera.name, state=camera_state(w)[0], status=camera_state(w)[1])
-                 for w in workers]
+        lines = [tr("tooltip.camera", name=w.camera.name, state=state, status=status)
+                 for w, (state, status) in ((w, camera_state(w)) for w in workers)]
         if not lines:
             lines.append(self.manager.error or tr("menu.no_cameras"))
         any_on = any(w.settings["blur"] for w in workers)

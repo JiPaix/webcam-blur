@@ -6,11 +6,13 @@ pkgdesc="Background blur for any webcam, as virtual cameras usable in every app 
 arch=('any')
 url="https://github.com/JiPaix/webcam-blur"
 license=('GPL-3.0-or-later')
-depends=('python' 'python-numpy' 'python-onnxruntime' 'python-opencv' 'python-pyqt6' 'python-pyudev')
+# V4L2LOOPBACK-MODULE: the kernel itself where it ships the module (CachyOS…), else v4l2loopback-dkms.
+# ncnn: the GPU path. Its Vulkan driver stays optional: which one depends on the graphics card.
+# ffmpeg: its command reads HEIC and AVIF photos (OpenCV already depends on the package).
+depends=('python' 'python-numpy' 'python-onnxruntime' 'python-opencv' 'python-pyqt6' 'python-pyudev'
+         'ncnn' 'ffmpeg' 'V4L2LOOPBACK-MODULE')
 makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
-optdepends=('ncnn: GPU acceleration with Vulkan (AMD, NVIDIA, Intel)'
-            'vulkan-driver: GPU acceleration (vulkan-radeon, vulkan-intel, nvidia-utils; usually installed)'
-            'v4l2loopback-dkms: if your kernel does not ship the v4l2loopback module')
+optdepends=('vulkan-driver: GPU acceleration (vulkan-radeon, vulkan-intel, nvidia-utils; usually installed)')
 install=webcam-blur.install
 _models="https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0"
 _ncnn="$url/releases/download/ncnn-models-1"  # the same models converted for ncnn (GPU)

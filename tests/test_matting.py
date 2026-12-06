@@ -7,7 +7,7 @@ import pytest
 from conftest import BACKGROUND, PERSON, TEXTURED, detail, mean_abs_diff, region
 
 from webcam_blur import matting
-from webcam_blur.stream import MAX_INTERVAL, adapt_interval, blur_background, matting_interval
+from webcam_blur.stream import MAX_INTERVAL, adapt_interval, blur_background, matting_interval, replace_background
 
 pytestmark = pytest.mark.usefixtures("models")
 
@@ -106,6 +106,16 @@ def test_blur_background(frame):
     out = blur_background(frame, a, 6.0)
     for name in TEXTURED:
         assert detail(out, name) < 0.3 * detail(frame, name), f"{name} is not blurred"
+    for name in PERSON:
+        assert mean_abs_diff(out, frame, name) < 2.0, f"{name} was altered"
+
+
+def test_replace_background(frame):
+    a = warm_alpha(matting.CpuMatter(matting.CpuMatter.create_session()), frame)
+    beach = np.full_like(frame, (200, 170, 40))
+    out = replace_background(frame, a, beach)
+    for name in BACKGROUND:
+        assert mean_abs_diff(out, beach, name) < 5.0, f"{name} still shows"
     for name in PERSON:
         assert mean_abs_diff(out, frame, name) < 2.0, f"{name} was altered"
 

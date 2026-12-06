@@ -3,23 +3,35 @@
 [![tests](https://github.com/JiPaix/webcam-blur/actions/workflows/tests.yml/badge.svg)](https://github.com/JiPaix/webcam-blur/actions/workflows/tests.yml)
 
 **Blur the background of your webcam on Linux, in every app:** Zoom, Teams, Google
-Meet, Discord, OBS, Firefox, Chrome… Turn it on and off with one click in the tray.
+Meet, Discord, OBS, Firefox, Chrome… Or put an image or a video in its place. Turn it on
+and off with one click in the tray.
 
 | No blur | Light | Medium | Strong |
 | :---: | :---: | :---: | :---: |
 | ![No blur](docs/images/strength-off.jpg) | ![Light blur](docs/images/strength-light.jpg) | ![Medium blur](docs/images/strength-medium.jpg) | ![Strong blur](docs/images/strength-strong.jpg) |
 
-<sub>Photo: NASA portrait of astronaut Sally Ride (public domain).</sub>
+Or with an image or a video in its place, blurred too if you like:
+
+| Image | Image, blurred | Video | Video, blurred |
+| :---: | :---: | :---: | :---: |
+| ![Image background](docs/images/background-image.jpg) | ![Blurred image background](docs/images/background-image-blurred.jpg) | ![Video background](docs/images/background-video.gif) | ![Blurred video background](docs/images/background-video-blurred.gif) |
+
+<sub>Photo: NASA portrait of astronaut Sally Ride (public domain). Backgrounds: NASA
+time-lapses filmed from the International Space Station
+([1](https://commons.wikimedia.org/wiki/File:Earth_Illuminated-_ISS_Time-lapse_Photography.webm),
+[2](https://commons.wikimedia.org/wiki/File:Earth-solar-array-timelapse.webm); public domain).</sub>
 
 ## Why Webcam Blur?
 
 - **Works everywhere.** Each webcam gets a twin called *"your webcam (blur)"*. Choose
   it in your app's camera settings, like any other camera. Your app doesn't need to
   support background blur.
+- **Or another background.** Show an image or a looping video instead of your room,
+  blurred too if you like.
 - **Plug and play.** New webcams are picked up as soon as you plug them in. Nothing to
   configure.
-- **One click.** Left-click the tray icon to switch the blur on or off for all your
-  webcams. Right-click for the settings.
+- **One click.** Left-click the tray icon to switch the blur (or your own background) on
+  or off for all your webcams. Right-click for the settings.
 - **Your webcam's settings, kept.** Brightness, exposure, white balance, focus and zoom
   as sliders, remembered and set again whenever the webcam is plugged in.
 - **Stays out of the way.** Until an app actually uses a camera, it needs about 40 MB of
@@ -39,15 +51,16 @@ Meet, Discord, OBS, Firefox, Chrome… Turn it on and off with one click in the 
 | :---: | :---: | :---: |
 | Blur on | A camera is in use | Blur off |
 
-Left-click the icon to turn the blur on or off for all webcams. Right-click opens the
-menu.
+Left-click the icon to turn the blur, or the background you chose, on or off for all
+webcams. Right-click opens the menu.
 
 ## The tray menu
 
 ![The Webcam Blur tray menu](docs/images/tray-menu.png)
 
 - **Webcam settings…** opens the settings window (below).
-- **Blur strength:** light, medium or strong (see the pictures above).
+- **Blur strength:** light, medium or strong (see the pictures above). It also applies
+  to a background image or video you chose to blur.
 - **Quality:** how finely the AI model looks at you. *Low*, the default, is the
   lightest, and its edges differ very little from *Standard*. *High* gives slightly
   finer edges around hair; it is much heavier, best with a graphics card. All the
@@ -63,8 +76,12 @@ menu.
 
 One tab per webcam:
 
-- **Blur the background:** on or off for that webcam. The tab also shows whether an app
-  is using it.
+- **Background:** *Unchanged*, *Blurred*, or *Image or video* for that webcam. The tab
+  also shows whether an app is using it.
+- **Image or video:** *Choose…* a file to show instead of your background. It fills the
+  picture (what sticks out is cropped) and the preview shows the result. A video plays
+  in a loop, at its own speed, without sound. Tick *Blur it too* to soften it, with the
+  tray menu's *Blur strength*. The file is remembered when you go back to *Blurred*.
 - **Resolution:** every resolution and frame rate your webcam supports, read from the
   webcam itself (e.g. 1080p · 30 fps or 720p · 60 fps). *Automatic* picks 720p at
   30 fps, which is what video-call apps send anyway.
@@ -110,9 +127,10 @@ Keep *Low* quality. If *Use GPU* is offered, ticking it saves processor time for
 keeps its frame rate and the cut-out simply updates less often.
 
 **The "Use GPU" option is missing.**
-The GPU runs the model through Vulkan with [ncnn](https://github.com/Tencent/ncnn): on
-Arch, `sudo pacman -S ncnn`, then restart Webcam Blur. It works with the usual Vulkan
-drivers (`vulkan-radeon` for AMD, `vulkan-intel` for Intel, the NVIDIA driver). At
+The GPU runs the model through Vulkan with [ncnn](https://github.com/Tencent/ncnn), which
+the Arch package installs. It also needs the Vulkan driver of your graphics card, usually
+there already: `vulkan-radeon` for AMD, `vulkan-intel` for Intel, the NVIDIA driver.
+Install it if it is missing, then restart Webcam Blur. At
 startup, a quick test runs the model on the GPU and on the processor: the option only
 appears if the GPU gives the same result, faster. Blurring still works without it, on
 the processor. The reason is in the log: `journalctl --user -t webcam-blur`.
@@ -122,6 +140,17 @@ Many webcams lower their frame rate in dim light to expose each picture longer. 
 Logitech webcams this is *Lower the frame rate in dim light*, under *Exposure* in the
 settings window: untick it. The picture gets darker instead. More light on your face
 fixes both.
+
+**Which images and videos can I use as a background?**
+Nearly all of them: JPEG, PNG, WebP, AVIF, HEIC (iPhone photos), GIF (animated too), MP4, MKV, WebM, MOV, AVI…
+Anything OpenCV and FFmpeg can read. If a file can't be read, or was moved or deleted,
+the settings window says so and your background is blurred instead: your room never
+shows by mistake. A video no larger than your webcam's resolution is the lightest.
+
+**The edges around me look rough on my new background.**
+A different background shows the cut-out's flaws more than a blur does. *Standard*
+quality gives cleaner edges, and the advice under "Bits of my hair…" below applies here
+as well.
 
 **How do I change brightness, focus or zoom?**
 In *Webcam settings…*, under *Image*. The blurred camera shows the change straight
@@ -156,17 +185,21 @@ cd webcam-blur
 makepkg -si
 ```
 
-For GPU acceleration (optional), also install `ncnn`. If pacman asks which onnxruntime
-build to install, pick `python-onnxruntime-cpu`: the GPU doesn't go through onnxruntime.
+Everything it needs comes with it, including `ncnn` for GPU acceleration. If pacman asks
+which onnxruntime build to install, pick `python-onnxruntime-cpu`: the GPU doesn't go
+through onnxruntime.
 
 The `v4l2loopback` kernel module (**version 0.13 or newer**) ships with some kernels,
-such as CachyOS. For other kernels, install `v4l2loopback-dkms`.
+such as CachyOS. For other kernels, `v4l2loopback-dkms` is installed along with Webcam
+Blur; it builds the module with your kernel's headers (`linux-headers` for the stock
+kernel), so install those too.
 
 ### Other distributions / from source
 
 Requirements: Python ≥ 3.11, PyQt6, OpenCV, NumPy, pyudev, onnxruntime, and the
 v4l2loopback module (≥ 0.13). For the GPU: the ncnn library (`libncnn.so.1`, built with
-Vulkan) and a Vulkan driver. Ubuntu 24.04 only packages v4l2loopback 0.12, which
+Vulkan) and a Vulkan driver. For HEIC and AVIF photos as backgrounds: the `ffmpeg`
+command, 7.0 or newer. Ubuntu 24.04 only packages v4l2loopback 0.12, which
 cannot create virtual cameras at runtime: build a newer one from source there.
 
 1. Install the system files (as root):
@@ -199,9 +232,9 @@ cannot create virtual cameras at runtime: build a newer one from source there.
                          │ an app opens "<webcam> (blur)"
                          ▼
               ┌──────────── stream process (only while an app reads) ────────────┐
- webcam ────▶ │ capture → person matting (RVM) → blurred background → writes     │ ──▶ the app
-              │ through the virtual camera's file descriptor handed over by the  │
-              │ tray; the model runs on the CPU or on the GPU (Vulkan)           │
+ webcam ────▶ │ capture → person matting (RVM) → blurred or replaced background  │ ──▶ the app
+              │ → writes through the virtual camera's file descriptor handed     │
+              │ over by the tray; the model runs on the CPU or the GPU (Vulkan)  │
               └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -220,6 +253,13 @@ cannot create virtual cameras at runtime: build a newer one from source there.
   ONNX Runtime on the processor, [ncnn](https://github.com/Tencent/ncnn) with Vulkan on the
   graphics card. The background is blurred with a background-weighted Gaussian, so the
   person doesn't bleed into the blur.
+- **A background image or video** is read by OpenCV, with FFmpeg behind it, in the
+  stream process. What a file is comes from reading it, not from its name. It is scaled
+  to fill the camera's picture, and the person is laid over it with the same cut-out. A
+  video is decoded in its own thread, at its own frame rate, and starts again at the
+  end: a slow or heavy video never holds the webcam's frames back. Only the pictures
+  the stream actually shows are converted and scaled. A file that can't be read is
+  replaced by the blur.
 - **Quality** sets the model and the size of the frame it sees. The cut-out is then
   scaled back to the webcam's resolution:
 
@@ -270,6 +310,11 @@ converts formats: that is most of what remains, and it grows with the resolution
 30 fps, *Low* costs about the same either way; the GPU makes the difference at higher
 qualities and frame rates.
 
+The table is for the blur. A background image costs slightly less (about 0.1 cores less
+at 720p). A background video adds its decoding: at 720p and 30 fps, a 720p H.264 video
+brings the total back to the blur's, a 1080p one costs about 0.2 cores more, and both
+need 30 to 40 MB more memory.
+
 ### Configuration file
 
 Everything is in the tray menu and the settings window. Settings are stored in
@@ -281,7 +326,10 @@ Everything is in the tray menu and the settings window. Settings are stored in
 | `use_gpu` | `true` / `false` (default) |
 | `quality` | `low` (default), `standard` or `high` |
 | `language` | e.g. `"fr"`; `null` follows the system locale |
-| `cameras.<id>.blur` | blur on/off for this camera |
+| `cameras.<id>.blur` | background effect (blur or your own background) on/off for this camera |
+| `cameras.<id>.background` | `blur` (default), or `file` to show `background_file` instead of the background |
+| `cameras.<id>.background_file` | path of the image or video chosen in the settings, `null` = none |
+| `cameras.<id>.background_blur` | `true` to blur that image or video too |
 | `cameras.<id>.mode` | resolution chosen in the settings (`{"width", "height", "fps"}`), `null` = automatic |
 | `cameras.<id>.controls` | image settings changed in the settings window, e.g. `{"gain": 100}`, set again when the webcam is plugged in |
 | `cameras.<id>.virtual` | `false` to never create a virtual camera for this webcam |

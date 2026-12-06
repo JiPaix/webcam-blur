@@ -31,11 +31,16 @@ the suffix.
 ## Code
 
 - `webcam_blur/app.py`: tray icon and menu.
-- `webcam_blur/settings.py`: the webcam settings window (blur, resolution, image controls).
+- `webcam_blur/settings.py`: the webcam settings window (background, resolution, image controls).
 - `webcam_blur/manager.py`: matches virtual cameras to plugged-in webcams.
 - `webcam_blur/worker.py`: one thread per webcam: keeps its virtual camera ready and
   starts the stream process while an app reads it.
-- `webcam_blur/stream.py`: the stream process (capture → matting → blur → virtual camera).
+- `webcam_blur/stream.py`: the stream process (capture → matting → blurred or replaced
+  background → virtual camera).
+- `webcam_blur/background.py`: the image or video shown instead of the background (OpenCV
+  with FFmpeg), and the check of a chosen file that the settings window runs.
+- `webcam_blur/files.py`: whether a chosen background file changed, asked in a thread so
+  that a disk that stopped answering never blocks the tray.
 - `webcam_blur/matting.py`: RVM on the CPU (onnxruntime).
 - `webcam_blur/ncnn.py`: RVM on the GPU (ncnn with Vulkan, through its C API with ctypes).
 - `webcam_blur/models.py`: model files, their downloads, and the model per quality.

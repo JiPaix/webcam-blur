@@ -1,17 +1,28 @@
-"""Webcam settings window: one tab per webcam with blur, resolution and the webcam's own
-image controls (exposure, white balance, focus…).
+"""Webcam settings window: one tab per webcam with the background (blurred, or replaced by an
+image or a video), resolution and the webcam's own image controls (exposure, white balance,
+focus…).
 
 The image controls live in the webcam and also apply to the raw camera. The ones changed
 here are saved in the config and set again whenever the webcam is plugged in (see
 Manager.add), since webcams forget them when unplugged.
 """
 
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-                             QPushButton, QScrollArea, QSlider, QTabWidget, QVBoxLayout, QWidget)
+import base64
+import html
+import json
+import os
+import time
+
+from PyQt6 import sip
+from PyQt6.QtCore import QProcess, QProcessEnvironment, QStandardPaths, Qt, QTimer
+from PyQt6.QtGui import QPixmap
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
+                             QPushButton, QScrollArea, QSizePolicy, QSlider, QTabWidget, QVBoxLayout, QWidget)
 
 from . import v4l2
+from .files import SHORT_PATIENCE, stamps
 from .i18n import number, tr
+from .proc import module_command
 
 # Known controls, in display order, by section. Others follow, under "Other", as the
 # webcam lists them.
@@ -25,6 +36,16 @@ SECTIONS = {
               "tilt_absolute"],
 }
 EXPOSURE = "exposure_time_absolute"  # in units of 100 µs
+
+EFFECTS = ("off", "blur", "file")  # the background choices, in display order
+# File types offered when choosing a background. Any other file OpenCV can read works too
+# ("All files"): what a file is comes from reading it (see background.py).
+MEDIA = ("jpg jpeg png webp avif heic heif jxl bmp tif tiff gif apng "
+         "mp4 m4v mov mkv webm avi mpg mpeg ts wmv flv ogv 3gp").split()
+PREVIEW_WIDTH = 128
+UNCHECKED = {"ok": False, "unchecked": True}  # the check gave no answer: nothing is known of the file
+CHECK_TIMEOUT = 20000  # ms: a check that takes longer (a stalled network folder) is stopped
+CHECK_AGAIN = 60       # s before a stopped check is tried again (the disk may have woken up)
 
 
 def mode_text(mode):
@@ -62,6 +83,34 @@ def sections(controls):
     return [(name, items) for name, items in grouped.items() if items]
 
 
+def set_background(set_camera, key, path):
+    """Show ``path`` instead of the camera's background."""
+    set_camera(key, "background_file", path)
+    set_camera(key, "background", "file")
+    set_camera(key, "blur", True)
+
+
+class ElidedLabel(QLabel):
+    """A label that shortens its text with … instead of widening the window."""
+
+    def __init__(self):
+        super().__init__()
+        self.full = ""
+        self.setTextFormat(Qt.TextFormat.PlainText)  # a file may be named <b>beach</b>.png
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def set_full_text(self, text):
+        self.full = text
+        self.elide()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.elide()
+
+    def elide(self):
+        self.setText(self.fontMetrics().elidedText(self.full, Qt.TextElideMode.ElideMiddle, self.width()))
+
+
 class CameraTab(QWidget):
     def __init__(self, worker, config, set_camera, status_text):
         super().__init__()
@@ -75,19 +124,57 @@ class CameraTab(QWidget):
         layout = QVBoxLayout(self)
         self.status = QLabel()
         layout.addWidget(self.status)
-        self.blur = QCheckBox(tr("settings.blur"))
-        self.blur.toggled.connect(lambda on: self.set_camera(self.key, "blur", on))
-        layout.addWidget(self.blur)
+        form = QFormLayout()
+        # Whatever the desktop's style prefers (Breeze: fields at their smallest, labels to the
+        # right): lists as wide as the window, labels in a column on the left.
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(form)
 
-        res_row = QHBoxLayout()
-        res_row.addWidget(QLabel(tr("settings.resolution")))
+        self.effect = QComboBox()
+        for effect in EFFECTS:
+            self.effect.addItem(tr(f"settings.background.{effect}"))
+        self.effect.activated.connect(self.on_effect)
+        form.addRow(tr("settings.background"), self.effect)
+        # The image or video shown instead of the background: preview, name, and its own blur.
+        self.file_box = QWidget()
+        box = QVBoxLayout(self.file_box)
+        box.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        self.preview = QLabel()
+        self.preview.setFixedSize(PREVIEW_WIDTH, PREVIEW_WIDTH * 9 // 16)
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setFrameShape(QLabel.Shape.StyledPanel)
+        row.addWidget(self.preview)
+        names = QVBoxLayout()
+        self.file_name = ElidedLabel()
+        names.addWidget(self.file_name)
+        self.file_note = QLabel()  # "video, plays in a loop", or why the file cannot be used
+        self.file_note.setWordWrap(True)
+        names.addWidget(self.file_note)
+        row.addLayout(names, 1)
+        choose = QPushButton(tr("settings.background.choose"))
+        choose.clicked.connect(self.choose_background)
+        row.addWidget(choose)
+        box.addLayout(row)
+        self.file_blur = QCheckBox(tr("settings.background.blur_file"))
+        self.file_blur.toggled.connect(lambda on: self.set_camera(self.key, "background_blur", on))
+        box.addWidget(self.file_blur)
+        form.addRow("", self.file_box)
+        self.checked = None      # (file, its date and size, preview size) the preview shows or is made for
+        self.check = None        # the process reading that file (see background.py)
+        self.background = None   # its answer
+        self.preview_scale = 1.0
+        self.slow = None         # what a check gave no answer for (it was stopped for taking too long, or crashed)
+        self.slow_since = 0.0    # when
+        self.checking = None     # [file, stamp] of the running check
+
         self.resolution = QComboBox()
         self.modes = [None] + v4l2.menu_modes(worker.modes)
         for _ in self.modes:
             self.resolution.addItem("")
         self.resolution.activated.connect(self.on_resolution)
-        res_row.addWidget(self.resolution, 1)
-        layout.addLayout(res_row)
+        form.addRow(tr("settings.resolution"), self.resolution)
         self.pending = QLabel(tr("settings.resolution_pending"))
         self.pending.setWordWrap(True)
         self.pending.setEnabled(False)
@@ -224,7 +311,142 @@ class CameraTab(QWidget):
         self.controls = self.read_controls() or self.controls
         self.show_controls()
 
-    # --- blur, resolution, status ---
+    # --- background, resolution, status ---
+
+    def on_effect(self, index):
+        effect = EFFECTS[index]
+        if effect == "file" and not self.worker.settings["background_file"]:
+            self.choose_background()  # shown once a file is chosen
+            return
+        if effect != "off":
+            self.set_camera(self.key, "background", effect)
+        self.set_camera(self.key, "blur", effect != "off")
+
+    def choose_background(self):
+        """Ask for an image or a video, without blocking the window."""
+        current = self.worker.settings["background_file"]
+        folder = os.path.dirname(current) if current else \
+            QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
+        # In both cases: cameras and phones write IMG_0001.JPG, and some file dialogs (GTK's)
+        # tell the two apart.
+        patterns = " ".join(f"*.{e} *.{e.upper()}" for e in MEDIA)
+        filters = "{} ({});;{} (*)".format(tr("settings.background.files"), patterns,
+                                          tr("settings.background.all_files"))
+        # The window's, not the tab's: tabs are rebuilt when a webcam is plugged in, and the
+        # choice is for the camera, whichever tab shows it by then.
+        dialog = QFileDialog(self.window(), tr("settings.background.choose_title"), folder, filters)
+        dialog.setFileMode(QFileDialog.FileMode.ExistingFile)
+        dialog.setOption(QFileDialog.Option.HideNameFilterDetails)  # the list of extensions is long
+        dialog.fileSelected.connect(lambda path, key=self.key, set_camera=self.set_camera:
+                                    set_background(set_camera, key, path))
+        dialog.rejected.connect(self.refresh)  # nothing chosen: the list goes back to what it was
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.open()
+
+    def set_background(self, path):
+        set_background(self.set_camera, self.key, path)
+
+    def check_background(self):
+        """Read the chosen file in a throwaway process (the tray never loads OpenCV): whether
+        it can be used, and its preview, cropped as the camera will show it."""
+        chosen = self.worker.settings
+        if not (chosen["blur"] and chosen["background"] == "file"):
+            return  # the preview is not shown
+        path = chosen["background_file"]
+        mode = self.worker.wanted_mode() if self.worker.modes else None
+        size = (PREVIEW_WIDTH, round(PREVIEW_WIDTH * mode.height / mode.width) if mode else PREVIEW_WIDTH * 9 // 16)
+        # Read again when the file changes, comes back or goes.
+        asked = (path, stamps.get(path, SHORT_PATIENCE), size)
+        if asked == self.checked or (asked == self.slow and time.monotonic() - self.slow_since < CHECK_AGAIN):
+            return
+        self.checked = asked
+        # A file that took too long is tried again, and counts as unreadable until it is read.
+        self.background = UNCHECKED if asked == self.slow else None
+        self.slow = None
+        if self.check is not None:
+            self.check.kill()  # still reading the previous file; on_checked() disposes of it
+            self.check = None
+        self.preview.setFixedSize(*size)
+        self.show_background()  # the name now, the preview when it is ready
+        if not path:
+            return
+        # As many pixels as the screen shows. Remembered: the window may be on another screen,
+        # or only then on a screen at all, when the preview arrives.
+        self.preview_scale = scale = self.devicePixelRatioF()
+        self.checking = list(asked[:2])  # [file, stamp], as the worker names what cannot be read
+        cmd, env = module_command("background")
+        self.check = check = QProcess(self)
+        environment = QProcessEnvironment()
+        for name, value in env.items():
+            environment.insert(name, value)
+        check.setProcessEnvironment(environment)
+        check.setProcessChannelMode(QProcess.ProcessChannelMode.ForwardedErrorChannel)  # why it failed: in the log
+        check.finished.connect(lambda *_: self.on_checked(check))
+        check.errorOccurred.connect(  # "finished" does not come for a process that could not start
+            lambda error: error == QProcess.ProcessError.FailedToStart and self.on_checked(check))
+        QTimer(check, singleShot=True, interval=CHECK_TIMEOUT, timeout=lambda: self.stop_slow_check(check)).start()
+        check.start(cmd[0], [*cmd[1:], path, str(round(size[0] * scale)), str(round(size[1] * scale))])
+
+    def stop_slow_check(self, check):
+        if check is self.check:
+            self.slow, self.slow_since, self.checked = self.checked, time.monotonic(), None  # tried again later
+        check.kill()
+
+    def stop_check(self):
+        """Before the tab goes: a check still running would report to a tab that is no more."""
+        if self.check is not None:
+            check, self.check = self.check, None
+            check.finished.disconnect()
+            check.errorOccurred.disconnect()
+            check.kill()
+            check.waitForFinished(1000)
+
+    def on_checked(self, check):
+        if sip.isdeleted(self) or sip.isdeleted(self.status):
+            return  # the tab is being deleted (the app quits with the window open), its check with it
+        check.deleteLater()
+        if check is not self.check:
+            return  # another file was chosen meanwhile
+        self.check = None
+        try:
+            answer = json.loads(bytes(check.readAllStandardOutput()).decode().strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            answer = None
+        if isinstance(answer, dict) and answer.get("ok") is True and isinstance(answer.get("preview"), str):
+            self.background = {"ok": True, "preview": answer["preview"], "video": bool(answer.get("video"))}
+        elif isinstance(answer, dict) and answer.get("ok") is False:
+            self.background = {"ok": False}
+        else:
+            # No answer: it crashed, or was stopped for taking too long. That says nothing of
+            # what the stream can read: the status is left to it, and the check is tried again later.
+            self.background = UNCHECKED
+            if self.checked is not None:
+                self.slow, self.slow_since, self.checked = self.checked, time.monotonic(), None
+        # The status then says what the camera will show, before any app uses it.
+        if self.background == {"ok": False}:
+            self.worker.unreadable = self.checking
+        elif self.background["ok"] and self.worker.unreadable == self.checking:
+            self.worker.unreadable = None
+        self.status.setText(self.status_text(self.worker))
+        self.show_background()
+
+    def show_background(self):
+        path, result = self.worker.settings["background_file"], self.background
+        self.file_name.set_full_text(os.path.basename(path) if path else tr("settings.background.none"))
+        # As it is written: a tooltip would take a name with <…> in it for formatted text.
+        self.file_name.setToolTip(f"<p style='white-space:pre'>{html.escape(path)}</p>" if path else "")
+        pixmap = QPixmap()
+        note = ""
+        if result is not None and not result["ok"]:
+            note = tr("settings.background.unchecked" if result.get("unchecked") else "settings.background.unreadable")
+        elif result is not None:
+            pixmap.loadFromData(base64.b64decode(result["preview"]))
+            pixmap.setDevicePixelRatio(self.preview_scale)
+            note = tr("settings.background.video") if result["video"] else ""
+        self.preview.setPixmap(pixmap)
+        self.file_note.setText(note)
+        self.file_note.setVisible(bool(note))
+        self.file_note.setEnabled(result is not None and not result["ok"])  # greyed unless it is a problem
 
     def on_resolution(self, index):
         mode = self.modes[index]
@@ -233,9 +455,13 @@ class CameraTab(QWidget):
     def refresh(self):
         w = self.worker
         self.status.setText(self.status_text(w))
-        self.blur.blockSignals(True)
-        self.blur.setChecked(w.settings["blur"])
-        self.blur.blockSignals(False)
+        effect = "off" if not w.settings["blur"] else "file" if w.settings["background"] == "file" else "blur"
+        self.effect.setCurrentIndex(EFFECTS.index(effect))
+        self.file_box.setVisible(effect == "file")
+        self.file_blur.blockSignals(True)
+        self.file_blur.setChecked(w.settings["background_blur"])
+        self.file_blur.blockSignals(False)
+        self.check_background()
         if w.modes:
             chosen = v4l2.find_mode(w.modes, w.settings.get("mode"))
             for i, mode in enumerate(self.modes):
@@ -290,6 +516,7 @@ class SettingsWindow(QWidget):
             while self.tabs.count():
                 tab = self.tabs.widget(0)
                 self.tabs.removeTab(0)
+                tab.stop_check()
                 tab.deleteLater()
             for w in workers:
                 tab = CameraTab(w, self.config, self.set_camera, self.status_text)

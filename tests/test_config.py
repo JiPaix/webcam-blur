@@ -74,3 +74,11 @@ def test_cameras_do_not_share_their_image_settings(tmp_path):
 def test_configs_do_not_share_state(tmp_path):
     Config(tmp_path / "a.json").camera("cam")["blur"] = False
     assert Config(tmp_path / "b.json").camera("cam")["blur"] is True
+
+
+def test_cameras_from_before_backgrounds_blur_as_before(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"cameras": {"cam": {"blur": False, "virtual": True, "mode": None, "controls": {}}}}))
+    cam = Config(path).camera("cam")
+    assert cam["blur"] is False
+    assert (cam["background"], cam["background_file"], cam["background_blur"]) == ("blur", None, False)

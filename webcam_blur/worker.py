@@ -14,6 +14,7 @@ from dataclasses import asdict
 
 from . import gpucheck, v4l2
 from .config import STRENGTHS
+from .files import stamps
 from .proc import module_command
 
 IDLE_GRACE = 3.0  # seconds without readers before stopping the stream (and releasing the webcam)
@@ -37,6 +38,9 @@ class CameraWorker(threading.Thread):
         self.in_use = False
         self.engine = ""   # gpu | cpu | gpu_starting | gpu_error:… | no_gpu | no_ncnn
         self.error = None  # translation key or message
+        self.background_error = False  # the stream cannot read the chosen background: it blurs instead
+        # [file, stamp] the stream, or the settings' check, could not read: known while idle too.
+        self.unreadable = None
         self.stop_evt = threading.Event()
 
     @property
@@ -101,9 +105,16 @@ class CameraWorker(threading.Thread):
             reason = "cpu"
         else:
             reason = "no_ncnn" if support.state == "no_ncnn" else "no_gpu"
-        return {"blur": self.settings["blur"], "sigma": STRENGTHS[self.config["strength"]],
+        cam = self.settings
+        background = None
+        if cam["background"] == "file" and cam["background_file"]:
+            # With the file's date and size: the stream reads it again when it changes (edited, or
+            # readable at last after a failed attempt).
+            background = [cam["background_file"], stamps.get(cam["background_file"])]
+        return {"blur": cam["blur"], "sigma": STRENGTHS[self.config["strength"]],
                 "gpu": use_gpu,
-                "quality": self.config["quality"], "cpu_reason": reason}
+                "quality": self.config["quality"], "cpu_reason": reason,
+                "background": background, "background_blur": cam["background_blur"]}
 
     def stream(self, out, mode):
         cmd, env = module_command("stream")
@@ -120,6 +131,11 @@ class CameraWorker(threading.Thread):
                     continue
                 if "engine" in message:
                     self.engine = message["engine"]
+                    self.on_change()
+                if "background_error" in message:
+                    self.background_error = message["background_error"]
+                    if "unreadable" in message:
+                        self.unreadable = message["unreadable"]
                     self.on_change()
                 if "error" in message:
                     errors.append(message["error"])
@@ -162,6 +178,7 @@ class CameraWorker(threading.Thread):
             self.proc = None
             self.in_use = False
             self.engine = ""
+            self.background_error = False
             self.on_change()
 
     @staticmethod

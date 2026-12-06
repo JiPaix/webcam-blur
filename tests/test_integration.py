@@ -18,9 +18,10 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
-from conftest import FRAME, PERSON, TEXTURED, detail, mean_abs_diff
+from conftest import BACKGROUND, FRAME, PERSON, TEXTURED, H, W, detail, mean_abs_diff, region
 
 from webcam_blur import cameras, gpucheck, ncnn, v4l2
 from webcam_blur.cameras import Camera
@@ -251,6 +252,135 @@ def test_blur_off_passes_the_image_through(pipeline, tmp_path):
     for name in PERSON:
         assert mean_abs_diff(out, FRAME, name) < 10
     assert wait_for(lambda: not worker_of(pipeline).in_use, IDLE_GRACE + 5)
+
+
+def stripes():
+    """A background unlike the test frame's: wide grey bands (the virtual camera's YUYV keeps greys exact)."""
+    image = np.empty((H, W, 3), np.uint8)
+    image[:] = np.where(np.arange(H) // 60 % 2 == 0, 50, 210).astype(np.uint8)[:, None, None]
+    return image
+
+
+def steepest_edge(img, name):
+    """Largest step between two rows: the bands' edges, which a blur spreads over many rows."""
+    rows = region(img, name)[:, :, 0].mean(axis=1)
+    return float(np.abs(np.diff(rows)).max())
+
+
+def show_file(pipeline, path, blur=False):
+    pipeline.config.camera(pipeline.cam.key).update(background="file", background_file=str(path),
+                                                    background_blur=blur)
+
+
+def blur_again(pipeline):
+    pipeline.config.camera(pipeline.cam.key).update(background="blur", background_file=None, background_blur=False)
+
+
+def test_app_gets_the_chosen_image_as_background(pipeline, tmp_path):
+    worker = worker_of(pipeline)
+    image = stripes()
+    path = tmp_path / "stripes.png"
+    assert cv2.imwrite(str(path), image)
+    show_file(pipeline, path)
+    out_path = tmp_path / "image.npy"
+    try:
+        # The choice also applies to a stream that is already running: the first seconds are blurred.
+        blur_again(pipeline)
+        proc = start_consumer(worker.output_path, 7, out_path)
+        assert wait_for(lambda: worker.in_use, 5)
+        time.sleep(2)
+        show_file(pipeline, path)
+        stats, out = finish_consumer(proc, out_path)
+        print(f"\nconsumer stats (image background): {stats}")
+        assert stats["fps_second_half"] >= MIN_FPS
+        for name in BACKGROUND:
+            assert mean_abs_diff(out, image, name) < 10, f"{name} should show the image"
+        for name in PERSON:
+            assert mean_abs_diff(out, FRAME, name) < 10, f"{name} should be untouched"
+        # Blurred too: the bands' edges go soft, the bands stay.
+        show_file(pipeline, path, blur=True)
+        _, blurred = consume(worker.output_path, 4, tmp_path)
+        for name in ("left_side", "right_side"):
+            assert steepest_edge(blurred, name) < 0.2 * steepest_edge(out, name), f"{name}: should be blurred"
+            assert abs(float(region(blurred, name).mean()) - float(region(image, name).mean())) < 10
+        # Effect off: the webcam's own picture.
+        pipeline.config.camera(pipeline.cam.key)["blur"] = False
+        _, plain = consume(worker.output_path, 4, tmp_path)
+        for name in TEXTURED:
+            assert detail(plain, name) > 0.7 * detail(FRAME, name), f"{name} should be as filmed"
+    finally:
+        pipeline.config.camera(pipeline.cam.key)["blur"] = True
+        blur_again(pipeline)
+    assert wait_for(lambda: not worker.in_use, IDLE_GRACE + 5)
+
+
+def test_app_gets_the_chosen_video_as_background(pipeline, tmp_path):
+    worker = worker_of(pipeline)
+    path = tmp_path / "loop.avi"
+    levels = (40, 120, 200)
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 5, (320, 180))
+    assert writer.isOpened()
+    for level in levels:
+        writer.write(np.full((180, 320, 3), level, np.uint8))
+    writer.release()
+    show_file(pipeline, path)
+    try:
+        seen = set()
+        for _ in range(4):  # an app only keeps its last frame: look until two of the pictures were seen
+            stats, out = consume(worker.output_path, 3.1, tmp_path)
+            assert stats["fps_second_half"] >= MIN_FPS
+            shown = float(region(out, "left_side").mean())
+            nearest = min(levels, key=lambda level: abs(level - shown))
+            assert abs(nearest - shown) < 10, "the background should be one of the video's pictures"
+            assert region(out, "left_side").std() < 5
+            seen.add(nearest)
+            for name in PERSON:
+                assert mean_abs_diff(out, FRAME, name) < 10, f"{name} should be untouched"
+            if len(seen) > 1:
+                break
+        assert len(seen) > 1, "the video should play"
+    finally:
+        blur_again(pipeline)
+    assert wait_for(lambda: not worker.in_use, IDLE_GRACE + 5)
+    assert worker.proc is None
+
+
+def test_unreadable_background_is_blurred_instead(pipeline, tmp_path):
+    """A file that is gone or is no picture must not show the room: it is blurred."""
+    worker = worker_of(pipeline)
+    show_file(pipeline, tmp_path / "deleted.png")
+    try:
+        _, out = consume(worker.output_path, 4, tmp_path)
+        assert worker.background_error, "the stream says so"
+        assert wait_for(lambda: not worker.in_use, IDLE_GRACE + 5)
+        assert worker.unreadable == [str(tmp_path / "deleted.png"), None], "remembered once the camera is idle"
+    finally:
+        blur_again(pipeline)
+    for name in TEXTURED:
+        assert detail(out, name) < 0.3 * detail(FRAME, name), f"{name} should be blurred"
+
+
+def test_background_file_that_arrives_or_changes_is_picked_up(pipeline, tmp_path):
+    """The same file name, read again while the camera is in use: once the file is there, and
+    when it is replaced by another picture."""
+    worker = worker_of(pipeline)
+    path = tmp_path / "later.png"
+    show_file(pipeline, path)
+    out_path = tmp_path / "later.npy"
+    try:
+        # Long enough for a slow machine: up to 8 s + 5 s below, then time to read the last file.
+        proc = start_consumer(worker.output_path, 18, out_path)
+        assert wait_for(lambda: worker.background_error, 8, 0.05), "the stream should say it cannot read the file"
+        assert cv2.imwrite(str(path), np.full((H, W, 3), 60, np.uint8))
+        assert wait_for(lambda: not worker.background_error, 5, 0.05), "the file is there now"
+        assert cv2.imwrite(str(path), stripes())
+        _, out = finish_consumer(proc, out_path)
+        for name in BACKGROUND:
+            assert mean_abs_diff(out, stripes(), name) < 10, f"{name} should show the file's latest picture"
+    finally:
+        blur_again(pipeline)
+    assert wait_for(lambda: not worker.in_use, IDLE_GRACE + 5)
+    assert not worker.background_error and worker.unreadable is None
 
 
 def test_resolution_choice(pipeline, tmp_path):

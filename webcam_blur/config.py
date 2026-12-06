@@ -18,10 +18,13 @@ DEFAULTS = {
     "cameras": {},      # per-camera settings, keyed by Camera.key
 }
 
-# Per camera: "blur" (effect on/off), "virtual" (create its virtual camera), "mode"
+# Per camera: "blur" (background effect on/off), "background" (the effect: "blur", or "file"
+# to show "background_file", an image or a video, instead of the background),
+# "background_blur" (blur that file too), "virtual" (create its virtual camera), "mode"
 # ({"width", "height", "fps"} chosen in the settings, or None for automatic) and "controls"
 # (image controls changed in the settings, {control key: value}, set again on plug-in).
-CAMERA_DEFAULTS = {"blur": True, "virtual": True, "mode": None, "controls": {}}
+CAMERA_DEFAULTS = {"blur": True, "background": "blur", "background_file": None, "background_blur": False,
+                   "virtual": True, "mode": None, "controls": {}}
 
 
 def _migrate(data):
